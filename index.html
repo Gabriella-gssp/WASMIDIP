@@ -1,0 +1,188 @@
+﻿<!doctype html>
+<html lang="pt-br">
+  <head>
+    <meta charset="utf-8" />
+    <title>WASMIDIP</title>
+  </head>
+  <body>
+    <h1>WASMIDIP</h1>
+
+    <button id="btn">Testar WASM</button>
+    <button id="play" disabled>Tocar</button>
+    <button id="stop" disabled>Parar</button>
+    <label style="margin-left: 12px;">
+      Volume
+      <input id="volume" type="range" min="0" max="100" value="20" />
+    </label>
+    <label style="margin-left: 12px;">
+      Máx. notas (performance)
+      <input id="maxNotes" type="number" min="50" step="50" value="1500" style="width: 90px;" />
+    </label>
+
+    <hr />
+
+    <input id="file" type="file" accept=".mid,.midi" />
+    <pre id="out"></pre>
+
+    <script type="module">
+      import init, { hello, parse_midi } from "./pkg/wasmidip.js";
+
+      const out = document.getElementById("out");
+      const fileInput = document.getElementById("file");
+      const playBtn = document.getElementById("play");
+      const stopBtn = document.getElementById("stop");
+      const volumeSlider = document.getElementById("volume");
+      const maxNotesInput = document.getElementById("maxNotes");
+
+      let lastParsed = null;
+
+      // Mantemos um único AudioContext (melhor performance e menos atraso)
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      let audioCtx = null;
+
+      // Nós de áudio "globais" para evitar clipping e melhorar timbre
+      let masterGain = null;
+      let masterFilter = null;
+
+      // Para parar: guardamos osciladores ativos
+      let activeOscillators = [];
+
+      function midiNoteToFreq(note) {
+        // A4=69 -> 440Hz
+        return 440 * Math.pow(2, (note - 69) / 12);
+      }
+
+      function ensureAudioGraph() {
+        if (!audioCtx) {
+          audioCtx = new AudioCtx();
+        }
+
+        // Em alguns browsers o contexto pode iniciar suspenso
+        if (audioCtx.state === "suspended") {
+          audioCtx.resume();
+        }
+
+        if (!masterGain) {
+          masterGain = audioCtx.createGain();
+          masterGain.gain.value = Number(volumeSlider.value) / 100; // 0..1
+          masterGain.connect(audioCtx.destination);
+        }
+
+        if (!masterFilter) {
+          // Um filtro global suaviza a aspereza (especialmente em triangle/saw)
+          masterFilter = audioCtx.createBiquadFilter();
+          masterFilter.type = "lowpass";
+          masterFilter.frequency.value = 2200;
+          masterFilter.Q.value = 0.7;
+
+          masterFilter.connect(masterGain);
+        }
+      }
+
+      function stopAll() {
+        for (const osc of activeOscillators) {
+          try {
+            osc.stop();
+          } catch (_) {}
+        }
+        activeOscillators = [];
+        stopBtn.disabled = true;
+      }
+
+      function playNotes(notes) {
+        ensureAudioGraph();
+        stopAll(); // evita sobreposição de execuções anteriores
+
+        // Performance: limitar a quantidade de notas tocadas
+        const maxNotes = Math.max(50, Number(maxNotesInput.value) || 1500);
+        const slice = notes.slice(0, maxNotes);
+
+        const t0 = audioCtx.currentTime + 0.05; // pequeno delay para estabilidade
+
+        // Envelope mais musical (evita clique e "estouro")
+        const ATTACK = 0.03;
+        const RELEASE = 0.06;
+
+        // Timbre melhor que sine. (Pode testar "sine" para mais suave.)
+        const OSC_TYPE = "triangle";
+
+        for (const n of slice) {
+          const start = t0 + (n.start_ms / 1000);
+          const dur = Math.max(60, n.duration_ms) / 1000;
+          const end = start + dur;
+
+          const osc = audioCtx.createOscillator();
+          osc.type = OSC_TYPE;
+          osc.frequency.value = midiNoteToFreq(n.note);
+
+          const gain = audioCtx.createGain();
+
+          // Velocity 0..127 -> ganho (baixo para não clipar; master controla volume geral)
+          const vel = n.velocity / 127;
+          const vol = Math.min(0.25, vel * 0.25);
+
+          // Conectar: osc -> gain -> filtro global -> master gain
+          osc.connect(gain);
+          gain.connect(masterFilter);
+
+          // Envelope (attack/release suaves)
+          gain.gain.setValueAtTime(0.0, start);
+          gain.gain.linearRampToValueAtTime(vol, start + ATTACK);
+
+          // garante que não tentamos setar valores após o fim
+          const releaseStart = Math.max(start + ATTACK, end - RELEASE);
+          gain.gain.setValueAtTime(vol, releaseStart);
+          gain.gain.linearRampToValueAtTime(0.0, end);
+
+          osc.start(start);
+          osc.stop(end + 0.02);
+
+          activeOscillators.push(osc);
+        }
+
+        stopBtn.disabled = false;
+      }
+
+      async function main() {
+        await init();
+
+        document.getElementById("btn").addEventListener("click", () => hello());
+
+        volumeSlider.addEventListener("input", () => {
+          // Atualiza volume global em tempo real
+          if (masterGain) {
+            masterGain.gain.value = Number(volumeSlider.value) / 100;
+          }
+        });
+
+        stopBtn.addEventListener("click", () => stopAll());
+
+        fileInput.addEventListener("change", async () => {
+          const f = fileInput.files?.[0];
+          if (!f) return;
+
+          const buf = await f.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+
+          try {
+            const parsed = parse_midi(bytes);
+            lastParsed = parsed;
+
+            out.textContent = JSON.stringify(parsed, null, 2);
+            playBtn.disabled = !(parsed && parsed.notes && parsed.notes.length > 0);
+          } catch (e) {
+            out.textContent = "Erro: " + e;
+            playBtn.disabled = true;
+          }
+        });
+
+        playBtn.addEventListener("click", () => {
+          if (!lastParsed?.notes?.length) return;
+          playNotes(lastParsed.notes);
+        });
+      }
+
+      main();
+    </script>
+  </body>
+</html>
